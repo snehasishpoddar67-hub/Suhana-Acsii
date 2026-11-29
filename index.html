@@ -1,0 +1,1229 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>ASCII Water Portrait</title>
+
+<style>
+  /* ---------- Page & canvas ---------- */
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #03050a;
+    overflow: hidden;
+    touch-action: none;
+    overscroll-behavior: none;
+    font-family: ui-monospace, Menlo, monospace;
+  }
+
+  canvas {
+    background: radial-gradient(ellipse at 50% 42%, #0b1426 0, #050912 55%, #020307 100%);
+    display: block;
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+
+  /* ---------- Hint text (top of screen) ---------- */
+  #hint {
+    position: fixed;
+    top: calc(8px + env(safe-area-inset-top, 0px));
+    left: 0;
+    right: 0;
+    text-align: center;
+    font-size: 11px;
+    letter-spacing: .14em;
+    color: rgba(200, 220, 255, .45);
+    pointer-events: none;
+  }
+
+  /* ---------- Bottom button bar ---------- */
+  #bar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    margin: 0 auto;
+    max-width: 560px;
+    bottom: 0;
+    display: flex;
+    gap: 12px;
+    padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+    z-index: 2;
+  }
+
+  button {
+    flex: 1;
+    padding: 15px 0;
+    font: 700 13px/1 ui-monospace, Menlo, monospace;
+    letter-spacing: .1em;
+    color: #dfeaff;
+    background: linear-gradient(180deg, rgba(150, 190, 255, .18), rgba(150, 190, 255, .05));
+    border: 1px solid rgba(160, 200, 255, .4);
+    border-radius: 16px;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    box-shadow: 0 0 18px rgba(110, 160, 255, .18);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button:active {
+    background: rgba(160, 200, 255, .35);
+  }
+
+  /* Sound on/off button (top right) */
+  #snd {
+    position: fixed;
+    top: calc(4px + env(safe-area-inset-top, 0px));
+    right: 10px;
+    flex: none;
+    width: 42px;
+    padding: 10px 0;
+    font-size: 16px;
+    z-index: 3;
+  }
+
+  /* ---------- "Tap to begin" start screen ---------- */
+  #go {
+    position: fixed;
+    inset: 0;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    background: radial-gradient(ellipse at 50% 42%, #0b1426 0, #050912 55%, #020307 100%);
+    color: #cfe0ff;
+    font: 700 18px ui-monospace, Menlo, monospace;
+    letter-spacing: .3em;
+    animation: pl 2.4s ease-in-out infinite;
+    cursor: pointer;
+  }
+
+  @keyframes pl {
+    50% { opacity: .55; }
+  }
+</style>
+</head>
+
+<body>
+
+<canvas id="c"></canvas>
+<div id="hint"></div>
+
+<div id="go"><div>TAP TO BEGIN</div></div>
+
+<button id="snd" aria-label="Toggle sound" title="Toggle sound">🔊</button>
+
+<div id="bar">
+  <button id="fall">▼ FALL</button>
+  <button id="re">↻ RESTART</button>
+  <button id="col">◐ MONO</button>
+</div>
+
+<script src="portrait-data.js"></script>
+<script>
+/* =====================================================================
+   ASCII WATER PORTRAIT
+   ---------------------------------------------------------------------
+   1. Data & constants
+   2. State variables
+   3. Layout (setup), glyph cache, particle building
+   4. Mode controls (colour, restart, fall)
+   5. Tilt / motion sensor
+   6. Sound (Web Audio) + haptics
+   7. Touch & mouse input
+   8. Button handlers
+   9. Fluid physics
+  10. Rendering (hint text, static cache, main frame loop)
+  11. Start-up & resize handling
+   ===================================================================== */
+
+
+/* ---------- 1. Data & constants ---------- */
+
+/* Stop with a clear message if portrait-data.js did not load */
+if (!window.PORTRAIT) {
+  document.getElementById('go').firstElementChild.textContent = 'portrait-data.js NOT FOUND';
+  throw new Error('portrait-data.js is missing or failed to load');
+}
+
+const PT   = window.PORTRAIT;
+const ROWS = PT.rows;            // ASCII characters, one string per row
+const CI   = PT.colors;          // colour index per character
+const PAL  = PT.palette;         // colour palette
+const RAMP = PT.ramp;            // brightness ramp of characters
+const C    = ROWS[0].length;     // columns
+const RW   = ROWS.length;        // rows
+const CA   = PT.cellAspect;      // character cell aspect ratio
+
+const BAR   = 80;                // space reserved for the bottom button bar (px)
+const BUILD = 3.6;               // build-in animation length (seconds)
+const FS    = 2.4;               // glyph scale used in fluid mode
+const KEEP  = 48;                // % of characters kept as fluid particles
+
+const COARSE = matchMedia('(pointer:coarse)').matches;   // touch device?
+const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) ||
+            (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+const cv   = document.getElementById('c');
+const x    = cv.getContext('2d');
+const hint = document.getElementById('hint');
+const go   = document.getElementById('go');
+
+/* Hint text shown at the top for each mode */
+const HINT = {
+  wait:  () => '',
+  build: () => '',
+  home:  () => COARSE ? 'TOUCH ANYWHERE ON THE PORTRAIT' : 'CLICK & DRAG ON THE PORTRAIT',
+  fluid: () => tilt
+    ? 'TILT YOUR PHONE · TOUCH TO STIR'
+    : (tiltNote || (COARSE ? 'TOUCH TO STIR' : 'CLICK & DRAG TO STIR'))
+};
+
+
+/* ---------- 2. State variables ---------- */
+
+/* Layout / canvas */
+let W, H, D;                     // width, height, device pixel ratio
+let cw, chh;                     // character cell width / height
+let ox, oy;                      // portrait offset on screen
+let floor;                       // y position of the "floor" in fluid mode
+
+/* Particles & glyph cache */
+let P = [];                      // all character particles
+let G = {};                      // glyph canvas cache
+let FIDX = [];                   // indices of particles used in fluid mode
+
+/* Mode & animation */
+let mode = 'home';               // 'wait' | 'build' | 'home' | 'fluid'
+let lastMode = '';
+let t0 = 0;                      // build animation start time
+let rip = [];                    // active ripples
+let MONO = false;                // monochrome toggle
+let started = false;
+
+/* Input */
+let touch = null;                // current touch/drag point
+
+/* Tilt (gravity direction) */
+let gx = 0, gy = 1;              // current gravity
+let tgx = 0, tgy = 1;            // target gravity
+let tilt = false;                // tilt sensor active?
+let tiltNote = '';               // message shown if tilt is unavailable
+
+/* Static-render caches */
+let STAT = null;                 // pre-rendered still portrait
+let still = false;               // true while the still portrait is already drawn on screen
+let GXa = null, GYa, GIa;        // glow buffers
+
+/* Fluid simulation arrays */
+let N = 0;
+let X, Y, VX, VY;                // positions & velocities
+let GL;                          // glyph list for fluid particles
+let ORD, CEL, CNT, POS;          // spatial-grid helpers (POS is a reused scratch buffer)
+let GC = 0, GR = 0;              // grid columns / rows
+let ema = 16;                    // smoothed frame time
+let iters = 2;                   // solver iterations (adaptive quality)
+let fast = true;
+
+/* Audio */
+const DROP_FILE = 'freesound_community-water-drip-45622.mp3';
+const DROP_LEN  = .5;
+let dropBuf = null;
+let AC = null;                   // AudioContext
+let MUTE = false;
+let master, noiseBuf, pinkBuf, revS;
+let lastDrop = 0;
+let flowG, flowF;
+let lastVib = 0;
+
+
+/* ---------- 3. Layout, glyph cache, particle building ---------- */
+
+/* Work out canvas size and where the portrait sits on screen */
+function setup() {
+  W = innerWidth;
+  H = innerHeight;
+  D = Math.min(devicePixelRatio || 1, W > 900 ? 2 : 1.5);
+  cv.width  = W * D;
+  cv.height = H * D;
+
+  STAT = null;
+  const top = Math.max(34, H * .05);
+  const av  = H - BAR - top - 6;
+  cw  = Math.min(W / C, av / (RW * CA));
+  chh = cw * CA;
+  ox  = (W - cw * C) / 2;
+  oy  = top + (av - chh * RW) / 2;
+  floor = H - BAR - 2;
+  G = {};
+}
+
+/* Get (or create) a cached canvas holding one rendered character */
+function glyph(ch, ci, mono, sc) {
+  sc = sc || 1;
+  const k = ch + ci + (mono ? 'm' : '') + sc;
+  if (G[k]) return G[k];
+
+  const w = Math.ceil(cw  * D * sc) + 3;
+  const h = Math.ceil(chh * D * sc) + 3;
+  const a = document.createElement('canvas');
+  a.width = w;
+  a.height = h;
+
+  const g = a.getContext('2d');
+  g.fillStyle = mono ? '#e6eeff' : PAL[ci];
+  g.font = `bold ${chh * D * .95 * sc}px ui-monospace,Menlo,monospace`;
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillText(ch, w / 2, h / 2 + 1);
+
+  return G[k] = { a, w: w / D, h: h / D };
+}
+
+/* Create one particle per visible character */
+function build() {
+  P = [];
+  for (let r = 0; r < RW; r++) {
+    for (let c = 0; c < C; c++) {
+      const ch = ROWS[r][c];
+      if (ch === ' ') continue;
+
+      P.push({
+        gi: P.length,
+        hx: ox + (c + .5) * cw,          // home position
+        hy: oy + (r + .5) * chh,
+        x: 0, y: 0, vx: 0, vy: 0,
+        r,
+        g: null,                          // current glyph (set by applyColor)
+        gc: glyph(ch, parseInt(CI[r][c], 16)),             // colour glyph
+        gm: glyph(ch, 0, true),                            // mono glyph
+        fc: glyph(ch, parseInt(CI[r][c], 16), false, FS),  // fluid colour glyph
+        fm: glyph(ch, 0, true, FS),                        // fluid mono glyph
+        f: null,                          // current fluid glyph
+        b: RAMP.indexOf(ch) / (RAMP.length - 1),           // brightness
+        ph: Math.random() * 6.28
+      });
+    }
+  }
+}
+
+
+/* ---------- 4. Mode controls ---------- */
+
+/* Switch every particle between colour and mono glyphs */
+function applyColor() {
+  STAT = null;
+  for (const p of P) {
+    p.g = MONO ? p.gm : p.gc;
+    p.f = MONO ? p.fm : p.fc;
+  }
+  if (mode === 'fluid') GL = FIDX.map(i => P[i].f);
+  document.getElementById('col').textContent = MONO ? '◐ COLOUR' : '◐ MONO';
+}
+
+/* Replay the build-in animation */
+function restart(snd) {
+  mode = 'build';
+
+  if (snd) {
+    sweep(BUILD);
+    const pat = [];
+    for (let i = 0; i < 9; i++) pat.push(10, Math.round(BUILD * 1000 / 9) - 10);
+    vib(pat);
+  }
+
+  t0 = performance.now();
+  rip = [];
+  for (const p of P) {
+    p.x = p.hx;
+    p.y = p.hy;
+    p.vx = p.vy = 0;
+  }
+}
+
+/* Turn the portrait into water */
+function fall() {
+  if (mode === 'fluid') return;
+  mode = 'fluid';
+  initFluid();
+  wave(3.4, .34, 1000);
+  wave(2.8, .18, 800, 1.5);
+  thump();
+  vib([30, 40, 45, 40, 70]);
+}
+
+
+/* ---------- 5. Tilt: gravity follows the phone ---------- */
+
+function onMotion(e) {
+  const a = e.accelerationIncludingGravity;
+  if (!a || a.x == null) return;
+
+  const s = IOS ? -1 : 1;
+  let ax = -a.x * s / 9.8;
+  let ay =  a.y * s / 9.8;
+
+  // compensate for screen rotation
+  const sw = screen.orientation ? screen.orientation.angle : 0;
+  if (sw === 90)       { [ax, ay] = [-ay, ax]; }
+  else if (sw === 270) { [ax, ay] = [ay, -ax]; }
+
+  const l = Math.hypot(ax, ay);
+  if (l > .08) { tgx = ax; tgy = ay; }
+  else         { tgx = 0;  tgy = .3; }
+
+  tilt = true;
+  if (mode === 'fluid') {
+    const h = HINT.fluid();
+    if (hint.textContent !== h) hint.textContent = h;
+  }
+}
+
+async function enableTilt() {
+  try {
+    if (window.DeviceMotionEvent && DeviceMotionEvent.requestPermission) {
+      const r = await DeviceMotionEvent.requestPermission();
+      if (r !== 'granted') {
+        tiltNote = 'ALLOW MOTION ACCESS FOR TILT';
+        return;
+      }
+    }
+    if (!enableTilt.on) {
+      addEventListener('devicemotion', onMotion);
+      enableTilt.on = 1;
+    }
+  } catch (e) {
+    tiltNote = 'TILT NEEDS HTTPS';
+  }
+}
+
+
+/* ---------- 6. Sound (Web Audio synth) + haptics ---------- */
+
+/* Create the audio engine on first use; resume it if suspended */
+function audio() {
+  if (!AC) {
+    const A = window.AudioContext || window.webkitAudioContext;
+    if (!A) return null;
+    AC = new A();
+
+    // Master chain: master -> lowpass -> compressor -> speakers
+    master = AC.createGain();
+    master.gain.value = .4;
+    const lp = AC.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 3400;
+    lp.Q.value = .3;
+    const cp = AC.createDynamicsCompressor();
+    master.connect(lp);
+    lp.connect(cp);
+    cp.connect(AC.destination);
+
+    // Reverb (generated impulse response)
+    const rev = AC.createConvolver();
+    const L = Math.floor(AC.sampleRate * .7);
+    const ir = AC.createBuffer(2, L, AC.sampleRate);
+    for (let c = 0; c < 2; c++) {
+      const q = ir.getChannelData(c);
+      for (let i = 0; i < L; i++) q[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / L, 2.6);
+    }
+    rev.buffer = ir;
+    const rg = AC.createGain();
+    rg.gain.value = .3;
+    rev.connect(rg);
+    rg.connect(master);
+    revS = AC.createGain();
+    revS.gain.value = .7;
+    revS.connect(rev);
+    loadDrop();
+
+    // Soft (brown-ish) noise buffer
+    const n = AC.sampleRate * 4;
+    const b = AC.createBuffer(1, n, AC.sampleRate);
+    const d = b.getChannelData(0);
+    let ls = 0;
+    for (let i = 0; i < n; i++) {
+      ls = (ls + .02 * (Math.random() * 2 - 1)) / 1.02;
+      d[i] = ls * 3.5;
+    }
+    noiseBuf = b;
+
+    // Pink noise buffer
+    const pb = AC.createBuffer(1, n, AC.sampleRate);
+    const pd = pb.getChannelData(0);
+    let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+    for (let i = 0; i < n; i++) {
+      const w = Math.random() * 2 - 1;
+      b0 = .99886 * b0 + w * .0555179;
+      b1 = .99332 * b1 + w * .0750759;
+      b2 = .969   * b2 + w * .153852;
+      b3 = .8665  * b3 + w * .3104856;
+      b4 = .55    * b4 + w * .5329522;
+      b5 = -.7616 * b5 - w * .016898;
+      pd[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * .5362) * .11;
+      b6 = w * .115926;
+    }
+    pinkBuf = pb;
+
+    // Continuous water-flow loop (volume driven by fluid speed)
+    const src = AC.createBufferSource();
+    src.buffer = pb;
+    src.loop = true;
+    flowF = AC.createBiquadFilter();
+    flowF.type = 'lowpass';
+    flowF.frequency.value = 500;
+    flowF.Q.value = .4;
+    const wg = AC.createGain();
+    wg.gain.value = .55;
+    flowG = AC.createGain();
+    flowG.gain.value = 0;
+    src.connect(flowF);
+    flowF.connect(wg);
+    wg.connect(flowG);
+    flowG.connect(master);
+    src.start();
+
+    // Slow LFOs that make the flow swell and fade
+    for (const [hz, tgt, amt] of [[.13, wg.gain, .42], [.13, flowF.frequency, 260], [.071, wg.gain, .12]]) {
+      const l = AC.createOscillator();
+      const lg = AC.createGain();
+      l.frequency.value = hz;
+      lg.gain.value = amt;
+      l.connect(lg);
+      lg.connect(tgt);
+      l.start();
+    }
+  }
+
+  if (AC.state === 'suspended') AC.resume();
+  return AC;
+}
+
+/* Vibration (haptics) */
+function vib(p) {
+  if (!MUTE && navigator.vibrate) {
+    try { navigator.vibrate(p) } catch (e) {}
+  }
+}
+
+/* Gain envelope helper: fast attack, exponential decay */
+function env(g, t, a, v, dur) {
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(v, t + a);
+  g.gain.exponentialRampToValueAtTime(.0008, t + dur);
+}
+
+/* Load the water-drip sample (falls back to synth "bloop" if missing) */
+function loadDrop() {
+  try {
+    fetch(DROP_FILE)
+      .then(r => { if (!r.ok) throw 0; return r.arrayBuffer() })
+      .then(b => new Promise((ok, no) => AC.decodeAudioData(b, ok, no)))
+      .then(d => { dropBuf = d })
+      .catch(() => {});
+  } catch (e) {}
+}
+
+/* Water-drop sound (sample, or synth fallback) */
+function dropSfx(v) {
+  if (!AC || MUTE) return;
+  if (!dropBuf) {
+    bloop(v * .4, 900 + Math.random() * 250);
+    return;
+  }
+
+  const t = AC.currentTime;
+  const s = AC.createBufferSource();
+  const g = AC.createGain();
+  s.buffer = dropBuf;
+
+  g.gain.setValueAtTime(v, t);
+  g.gain.setValueAtTime(v, t + DROP_LEN - .15);
+  g.gain.linearRampToValueAtTime(0, t + DROP_LEN);
+  s.connect(g);
+  g.connect(master);
+
+  const r = AC.createGain();
+  r.gain.value = .15;
+  g.connect(r);
+  r.connect(revS);
+
+  s.start(t, 0, DROP_LEN);
+  s.stop(t + DROP_LEN + .02);
+}
+
+/* Synthesised bubble "bloop" */
+function bloop(v, f) {
+  if (!AC || MUTE) return;
+  const t = AC.currentTime;
+
+  // two pitched blips
+  for (const [d, m, k, r] of [[0, 1, 1, 1.5], [.085, 1.22, .3, 1.4]]) {
+    const t1 = t + d;
+    const ff = f * m;
+    for (const [h, hk] of [[1, 1], [2, .2]]) {
+      const o = AC.createOscillator();
+      const g = AC.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(ff * h, t1);
+      o.frequency.linearRampToValueAtTime(ff * h * r, t1 + .075);
+      g.gain.setValueAtTime(0, t1);
+      g.gain.linearRampToValueAtTime(v * k * hk, t1 + .003);
+      g.gain.setTargetAtTime(0, t1 + .003, .032);
+      o.connect(g);
+      g.connect(master);
+      g.connect(revS);
+      o.start(t1);
+      o.stop(t1 + .3);
+    }
+  }
+
+  // tiny noise "splash" on top
+  const s  = AC.createBufferSource();
+  const bp = AC.createBiquadFilter();
+  const cg = AC.createGain();
+  s.buffer = pinkBuf;
+  bp.type = 'bandpass';
+  bp.frequency.value = 3000;
+  bp.Q.value = 1.2;
+  env(cg, t, .001, v * .3, .012);
+  s.connect(bp);
+  bp.connect(cg);
+  cg.connect(master);
+  s.start(t, Math.random() * 2);
+  s.stop(t + .02);
+}
+
+/* Rising and falling wave of water noise */
+function wave(dur, peak, f1, delay) {
+  if (!AC || MUTE) return;
+  const t = AC.currentTime + (delay || 0);
+  const s = AC.createBufferSource();
+  const f = AC.createBiquadFilter();
+  const g = AC.createGain();
+
+  s.buffer = pinkBuf;
+  s.loop = true;
+  f.type = 'lowpass';
+  f.Q.value = .4;
+  f.frequency.setValueAtTime(220, t);
+  f.frequency.exponentialRampToValueAtTime(f1, t + dur * .4);
+  f.frequency.exponentialRampToValueAtTime(200, t + dur);
+
+  g.gain.setValueAtTime(.0008, t);
+  g.gain.exponentialRampToValueAtTime(peak, t + dur * .4);
+  g.gain.exponentialRampToValueAtTime(.0008, t + dur);
+
+  s.connect(f);
+  f.connect(g);
+  g.connect(master);
+  s.start(t, Math.random() * 2);
+  s.stop(t + dur + .1);
+}
+
+/* Filtered noise burst */
+function burst(dur, f0, f1, v) {
+  if (!AC || MUTE) return;
+  const t = AC.currentTime;
+  const s = AC.createBufferSource();
+  const f = AC.createBiquadFilter();
+  const g = AC.createGain();
+
+  s.buffer = noiseBuf;
+  f.type = 'lowpass';
+  f.Q.value = .3;
+  f.frequency.setValueAtTime(f0, t);
+  f.frequency.exponentialRampToValueAtTime(f1, t + dur);
+  env(g, t, Math.min(.3, dur * .4), v, dur);
+
+  s.connect(f);
+  f.connect(g);
+  g.connect(master);
+  s.start(t);
+  s.stop(t + dur + .05);
+}
+
+/* Low thump (used when the portrait falls) */
+function thump() {
+  if (!AC || MUTE) return;
+  const t = AC.currentTime;
+  const o = AC.createOscillator();
+  const g = AC.createGain();
+
+  o.frequency.setValueAtTime(95, t);
+  o.frequency.exponentialRampToValueAtTime(50, t + .4);
+  env(g, t, .05, .14, .5);
+
+  o.connect(g);
+  g.connect(master);
+  o.start(t);
+  o.stop(t + .55);
+}
+
+/* Rising sweep + soft chord (used for the build-in animation) */
+function sweep(dur) {
+  if (!AC || MUTE) return;
+  const t = AC.currentTime;
+  const o = AC.createOscillator();
+  const g = AC.createGain();
+
+  o.type = 'sine';
+  o.frequency.setValueAtTime(180, t);
+  o.frequency.exponentialRampToValueAtTime(900, t + dur);
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(.045, t + .5);
+  g.gain.setValueAtTime(.045, t + dur - .3);
+  g.gain.linearRampToValueAtTime(0, t + dur + .1);
+  o.connect(g);
+  g.connect(master);
+  o.start(t);
+  o.stop(t + dur + .15);
+
+  // closing chord
+  for (const [f, d] of [[523, 0], [659, .2], [784, .4]]) {
+    const c  = AC.createOscillator();
+    const cg = AC.createGain();
+    c.frequency.value = f;
+    env(cg, t + dur + d, .06, .06, 1.4);
+    c.connect(cg);
+    cg.connect(master);
+    c.start(t + dur + d);
+    c.stop(t + dur + d + 1.5);
+  }
+}
+
+/* Short UI click */
+function tick() {
+  if (!AC || MUTE) return;
+  const t = AC.currentTime;
+  const o = AC.createOscillator();
+  const g = AC.createGain();
+
+  o.type = 'sine';
+  o.frequency.value = 620;
+  env(g, t, .01, .05, .12);
+  o.connect(g);
+  g.connect(master);
+  o.start(t);
+  o.stop(t + .15);
+}
+
+/* Sound + haptics when the portrait is touched */
+function touchSfx(a, start) {
+  if (!AC || mode === 'build') return;
+
+  if (mode === 'fluid') {
+    wave(.9, .1 * a, 750);
+    vib(start ? 14 : 5);
+  } else {
+    if (start || performance.now() - lastDrop > 120) {
+      lastDrop = performance.now();
+      dropSfx((start ? .85 : .55) * a);
+    }
+    vib(start ? 14 : 5);
+  }
+}
+
+/* Continuous flowing-water sound, driven by average particle speed */
+function flowSfx(sp, now) {
+  if (!AC) return;
+
+  const on = !MUTE && mode === 'fluid';
+  const v = on ? Math.min(.2, sp * .06) : 0;
+  flowG.gain.setTargetAtTime(v, AC.currentTime, .08);
+  if (on) flowF.frequency.setTargetAtTime(420 + Math.min(sp, 4) * 90, AC.currentTime, .3);
+
+  if (on && sp > 1.2 && now - lastVib > 150) {
+    lastVib = now;
+    vib(Math.min(14, 3 + sp * 2));
+  }
+}
+
+
+/* ---------- 7. Touch & mouse input ---------- */
+
+/* k: 's' = start of touch/click, 'm' = move */
+function ptr(e, k) {
+  if (mode === 'build' || mode === 'wait') { touch = null; return; }
+
+  const t = e.touches && e.touches[0] || e;
+  const px = t.clientX;
+  const py = t.clientY;
+  const n = performance.now();
+
+  if (k === 's') {
+    audio();
+    touch = { x: px, y: py, lx: px, ly: py, vx: 0, vy: 0 };
+    rip.push({ x: px, y: py, t: n, a: 1 });
+    touchSfx(1, 1);
+  }
+  else if (touch) {
+    touch.vx = px - touch.x;
+    touch.vy = py - touch.y;
+    touch.x = px;
+    touch.y = py;
+
+    // spawn a new ripple after the finger has travelled far enough
+    if (Math.hypot(px - touch.lx, py - touch.ly) > 20 * Math.max(1, cw / 3)) {
+      rip.push({ x: px, y: py, t: n, a: .6 });
+      touch.lx = px;
+      touch.ly = py;
+      touchSfx(.5, 0);
+    }
+  }
+
+  if (rip.length > 14) rip.shift();
+}
+
+/* Touch events */
+cv.addEventListener('touchstart', e => { e.preventDefault(); ptr(e, 's') }, { passive: false });
+cv.addEventListener('touchmove',  e => { e.preventDefault(); ptr(e, 'm') }, { passive: false });
+cv.addEventListener('touchend',    () => touch = null);
+cv.addEventListener('touchcancel', () => touch = null);
+
+/* Mouse events */
+cv.addEventListener('mousedown', e => ptr(e, 's'));
+cv.addEventListener('mousemove', e => e.buttons && ptr(e, 'm'));
+addEventListener('mouseup', () => touch = null);
+
+
+/* ---------- 8. Button handlers ---------- */
+
+document.getElementById('fall').onclick = () => {
+  audio();
+  enableTilt();
+  fall();
+};
+
+document.getElementById('col').onclick = () => {
+  audio();
+  MONO = !MONO;
+  applyColor();
+  tick();
+  vib(8);
+};
+
+document.getElementById('re').onclick = () => {
+  audio();
+  enableTilt();
+  restart(true);
+};
+
+document.getElementById('snd').onclick = () => {
+  audio();
+  MUTE = !MUTE;
+  document.getElementById('snd').textContent = MUTE ? '🔇' : '🔊';
+  if (MUTE && navigator.vibrate) navigator.vibrate(0);
+  else tick();
+};
+
+
+/* ---------- 9. Fluid physics (typed arrays + sorted grid, adaptive quality) ---------- */
+
+/* Pick which characters become fluid particles and give them starting values */
+function initFluid() {
+  FIDX = [];
+  for (let i = 0; i < P.length; i++) {
+    if (((Math.imul(i + 1, 2654435761)) >>> 0) % 100 < KEEP) FIDX.push(i);
+  }
+
+  N = FIDX.length;
+  X   = new Float32Array(N);
+  Y   = new Float32Array(N);
+  VX  = new Float32Array(N);
+  VY  = new Float32Array(N);
+  ORD = new Int32Array(N);
+  CEL = new Int32Array(N);
+  GL  = FIDX.map(i => P[i].f);
+
+  for (let k = 0; k < N; k++) {
+    const p = P[FIDX[k]];
+    X[k]  = p.hx;
+    Y[k]  = p.hy;
+    VX[k] = (Math.random() - .5) * .6;
+    VY[k] = Math.random() * .4;
+  }
+}
+
+/* Push two overlapping particles apart and share a little velocity */
+function pair(i, j, m, m2) {
+  const dx = X[j] - X[i];
+  const dy = Y[j] - Y[i];
+  const d2 = dx * dx + dy * dy;
+
+  if (d2 < m2 && d2 > 1e-6) {
+    const d = Math.sqrt(d2);
+    const s = (m - d) / d * .5;
+    const ux = dx * s;
+    const uy = dy * s;
+    X[i] -= ux;  Y[i] -= uy;
+    X[j] += ux;  Y[j] += uy;
+
+    const vx = (VX[j] - VX[i]) * .05;
+    const vy = (VY[j] - VY[i]) * .05;
+    VX[i] += vx;  VY[i] += vy;
+    VX[j] -= vx;  VY[j] -= vy;
+  }
+}
+
+/* One simulation step */
+function fluid() {
+  const r  = cw * .5 * FS;               // particle radius
+  const m  = 2 * r;                      // minimum distance between particles
+  const m2 = m * m;
+  const CS = m;                          // grid cell size
+  const gc = Math.ceil(W / CS) + 2;      // grid columns
+  const gr = Math.ceil(H / CS) + 2;      // grid rows
+
+  if (gc * gr + 2 !== (CNT && CNT.length)) {
+    CNT = new Int32Array(gc * gr + 2);
+    POS = new Int32Array(gc * gr + 2);
+  }
+  GC = gc;
+  GR = gr;
+
+  // ease gravity toward the tilt target
+  gx += (tgx - gx) * .2;
+  gy += (tgy - gy) * .2;
+
+  const K  = Math.max(1, cw / 3);        // scale factor for bigger screens
+  const GX = gx * .34 * K;
+  const GY = gy * .34 * K;
+  const tc = touch;
+  const tr = 60 * K;                     // touch influence radius
+  const tr2 = tr * tr;
+
+  /* Step 1: apply gravity, touch force, and wall/floor collisions */
+  for (let i = 0; i < N; i++) {
+    let vx = (VX[i] + GX) * .994;
+    let vy = (VY[i] + GY) * .994;
+    let px = X[i];
+    let py = Y[i];
+
+    if (tc) {
+      const dx = px - tc.x;
+      const dy = py - tc.y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < tr2) {
+        const d = Math.sqrt(d2) + .01;
+        const f = 1 - d / tr;
+        vx += (dx / d * f * 1.2 + tc.vx * f * .1) * K;
+        vy += (dy / d * f * 1.2 + tc.vy * f * .1) * K;
+      }
+    }
+
+    px += vx;
+    py += vy;
+
+    if (px < r)          { px = r;     vx *= -.25 }
+    else if (px > W - r) { px = W - r; vx *= -.25 }
+
+    if (py > floor)   { py = floor; vy *= -.2;  vx *= .97 }
+    else if (py < r)  { py = r;     vy *= -.25; vx *= .97 }
+
+    X[i] = px;
+    Y[i] = py;
+    VX[i] = vx;
+    VY[i] = vy;
+  }
+
+  /* Step 2: resolve particle-to-particle overlaps using a sorted grid */
+  for (let it = 0; it < iters; it++) {
+    CNT.fill(0);
+
+    // count particles per cell
+    for (let i = 0; i < N; i++) {
+      const c = ((Y[i] / CS) | 0) * gc + ((X[i] / CS) | 0);
+      CEL[i] = c;
+      CNT[c + 1]++;
+    }
+
+    // prefix sums -> cell start offsets
+    for (let c = 1; c < CNT.length; c++) CNT[c] += CNT[c - 1];
+
+    // sort particles by cell
+    POS.set(CNT.subarray(0, gc * gr));
+    for (let i = 0; i < N; i++) ORD[POS[CEL[i]]++] = i;
+
+    // check each cell against itself and 4 neighbouring cells
+    for (let c = 0; c < gc * gr; c++) {
+      const s = CNT[c];
+      const e = CNT[c + 1];
+      if (s === e) continue;
+
+      for (let k = s; k < e; k++) {
+        const i = ORD[k];
+
+        for (let k2 = k + 1; k2 < e; k2++) pair(i, ORD[k2], m, m2);
+
+        for (let o = 0; o < 4; o++) {
+          const cc = c + (o === 0 ? 1 : o === 1 ? gc - 1 : o === 2 ? gc : gc + 1);
+          if (cc >= gc * gr) continue;
+          for (let k2 = CNT[cc], e2 = CNT[cc + 1]; k2 < e2; k2++) pair(i, ORD[k2], m, m2);
+        }
+      }
+    }
+
+    // keep everything inside the screen
+    for (let i = 0; i < N; i++) {
+      if (Y[i] > floor)   Y[i] = floor;
+      else if (Y[i] < r)  Y[i] = r;
+      if (X[i] < r)           X[i] = r;
+      else if (X[i] > W - r)  X[i] = W - r;
+    }
+  }
+}
+
+/* Draw all fluid particles */
+function drawFluid() {
+  x.setTransform(1, 0, 0, 1, 0, 0);
+  for (let i = 0; i < N; i++) {
+    const a = GL[i].a;
+    x.drawImage(a, Math.round(X[i] * D - a.width / 2), Math.round(Y[i] * D - a.height / 2));
+  }
+}
+
+
+/* ---------- 10. Rendering ---------- */
+
+/* Pre-render the still portrait once so idle frames are just one drawImage */
+function mkStatic() {
+  STAT = document.createElement('canvas');
+  STAT.width  = cv.width;
+  STAT.height = cv.height;
+  const c = STAT.getContext('2d');
+
+  for (const p of P) {
+    const a = p.g.a;
+    c.drawImage(a, Math.round(p.hx * D - a.width / 2), Math.round(p.hy * D - a.height / 2));
+  }
+}
+
+/* Main animation loop */
+function frame(now) {
+  // update hint text when the mode changes
+  if (mode !== lastMode) {
+    lastMode = mode;
+    hint.textContent = HINT[mode]();
+  }
+
+  // idle fast path: the still portrait is already on screen and nothing is
+  // moving, so skip clearing/redrawing the canvas (saves battery, no visual change)
+  if (mode === 'home' && still && STAT && !rip.length) {
+    frame.l = now;
+    if (AC) flowSfx(0, now);
+    requestAnimationFrame(frame);
+    return;
+  }
+
+  still = false;
+  x.setTransform(1, 0, 0, 1, 0, 0);
+  x.clearRect(0, 0, cv.width, cv.height);
+
+  // waiting for the first tap: draw nothing
+  if (mode === 'wait') {
+    requestAnimationFrame(frame);
+    return;
+  }
+
+  const dt = Math.min(now - (frame.l || now), 50);   // clamp so one stalled frame cannot drop quality
+  frame.l = now;
+
+  if (mode === 'fluid') {
+    /* ----- Fluid mode ----- */
+    ema += (dt - ema) * .1;
+    if (ema > 14.5) iters = 1;         // lower quality if frames are slow
+    else if (ema < 12.5) iters = 2;
+    fluid();
+    drawFluid();
+
+    // average speed -> flowing-water sound
+    let sp = 0;
+    for (let i = 0; i < N; i += 9) sp += Math.abs(VX[i]) + Math.abs(VY[i]);
+    flowSfx(sp / (N / 9), now);
+  }
+  else {
+    /* ----- Portrait mode (build-in animation, idle, ripples) ----- */
+    if (AC) flowSfx(0, now);
+
+    const el = (now - t0) / 1000;
+    const building = mode === 'build';
+
+    rip = rip.filter(r => now - r.t < 2800);
+    if (rip.length > 6) rip = rip.slice(-6);
+
+    if (!building && !rip.length) {
+      // idle: just blit the cached still image
+      if (!STAT) mkStatic();
+      x.drawImage(STAT, 0, 0);
+      still = true;
+    }
+    else {
+      if (!GXa) {
+        GXa = new Float32Array(P.length);
+        GYa = new Float32Array(P.length);
+        GIa = new Int32Array(P.length);
+      }
+
+      // precompute ripple parameters
+      const K = Math.max(1, cw / 3);
+      const RR = rip.map(r => {
+        const age = (now - r.t) / 1000;
+        const f   = age * 240 * K;                 // wave-front radius
+        const lo  = f > 170 * K ? f - 170 * K : 0; // inner edge of the wave band
+        return {
+          x: r.x,
+          y: r.y,
+          f,
+          hi: (f + 60 * K) * (f + 60 * K),
+          lo: lo * lo,
+          k: Math.exp(-age * 1.6) * r.a
+        };
+      });
+
+      let gn = 0;   // number of glowing particles this frame
+
+      for (const p of P) {
+        let px = p.hx;
+        let py = p.hy;
+        let a = 1;     // alpha
+        let fl = 0;    // "falling in" amount during build
+
+        // build-in animation: rows fade in from top to bottom
+        if (building) {
+          const s = (el - p.r / RW * BUILD) / .5;
+          if (s <= 0) continue;
+          a = Math.min(1, s);
+          fl = 1 - a;
+          py -= fl * fl * 10;
+        }
+
+        // ripple displacement
+        let glow = 0;
+        for (const r of RR) {
+          const dx = p.hx - r.x;
+          const dy = p.hy - r.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 > r.hi || d2 < r.lo) continue;
+
+          const d = Math.sqrt(d2) + .01;
+          const w = d - r.f;
+          const o = Math.sin(w * .15 / K) * r.k * Math.exp((-Math.abs(w) / 55 - d / 400) / K) * 10 * K;
+          px += dx / d * o;
+          py += dy / d * o;
+          glow += Math.abs(o);
+        }
+
+        // draw the character
+        const g  = p.g.a;
+        const X0 = Math.round(px * D - g.width / 2);
+        const Y0 = Math.round(py * D - g.height / 2);
+        if (a < 1) {
+          x.globalAlpha = a;
+          x.drawImage(g, X0, Y0);
+          x.globalAlpha = 1;
+        } else {
+          x.drawImage(g, X0, Y0);
+        }
+
+        // remember glowing characters for the second pass
+        if (glow > 1.6 || fl > .3) {
+          GXa[gn] = X0;
+          GYa[gn] = Y0;
+          GIa[gn++] = p.gi;
+        }
+      }
+
+      // glow pass: redraw glowing characters additively
+      if (gn) {
+        x.globalCompositeOperation = 'lighter';
+        x.globalAlpha = .55;
+        for (let i = 0; i < gn; i++) x.drawImage(P[GIa[i]].g.a, GXa[i], GYa[i]);
+        x.globalAlpha = 1;
+        x.globalCompositeOperation = 'source-over';
+      }
+
+      // build-in animation: glowing scan line, then switch to 'home'
+      if (building) {
+        x.setTransform(D, 0, 0, D, 0, 0);
+        const f  = oy + el / BUILD * chh * RW * 1.04;
+        const gr = x.createLinearGradient(0, f - 26, 0, f + 2);
+        gr.addColorStop(0, 'rgba(120,180,255,0)');
+        gr.addColorStop(1, 'rgba(190,225,255,.5)');
+
+        x.globalCompositeOperation = 'lighter';
+        x.fillStyle = gr;
+        x.fillRect(0, f - 26, W, 28);
+        x.globalCompositeOperation = 'source-over';
+
+        if (el > BUILD + .8) { mode = 'home'; }
+      }
+    }
+  }
+
+  requestAnimationFrame(frame);
+}
+
+
+/* ---------- 11. Start-up & resize handling ---------- */
+
+function start() {
+  if (started) return;
+  started = true;
+  go.style.display = 'none';
+  restart(true);
+}
+
+go.addEventListener('click', () => {
+  audio();
+  enableTilt();
+  start();
+});
+
+/* Initial setup */
+setup();
+build();
+applyColor();
+mode = 'wait';
+
+/* Desktop wording on the start screen */
+if (!COARSE) go.firstElementChild.innerHTML = 'CLICK TO BEGIN';
+
+/* Rebuild on resize (ignores tiny height changes such as mobile address bar) */
+let lw = innerWidth, lh = innerHeight, rt = 0;
+addEventListener('resize', () => {
+  clearTimeout(rt);
+  rt = setTimeout(() => {
+    if (innerWidth === lw && Math.abs(innerHeight - lh) < 160) return;
+    lw = innerWidth;
+    lh = innerHeight;
+    setup();
+    build();
+    applyColor();
+    rip = [];
+    touch = null;
+    mode = started ? 'home' : 'wait';
+  }, 250);
+});
+
+/* Pause sound while the tab/app is in the background */
+document.addEventListener('visibilitychange', () => {
+  if (!AC) return;
+  if (document.hidden) AC.suspend();
+  else if (started) AC.resume();
+});
+
+/* If audio is already allowed (autoplay), skip the start screen */
+try {
+  const c = audio();
+  if (c) setTimeout(() => { if (c.state === 'running') start(); }, 350);
+} catch (e) {}
+
+requestAnimationFrame(frame);
+</script>
+
+</body>
+</html>
